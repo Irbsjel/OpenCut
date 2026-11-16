@@ -1,10 +1,13 @@
+import type { ElementAnimations } from "@/animation/types";
 import type { EffectPass } from "@/effects/types";
 import type { ParamValues } from "@/params";
 import { BaseNode } from "./base-node";
 
 export type EffectLayerNodeParams = {
+	effectId: string;
 	effectType: string;
 	effectParams: ParamValues;
+	animations?: ElementAnimations;
 	timeOffset: number;
 	duration: number;
 };

@@ -765,9 +765,16 @@ function resolveEffectLayerNode({
 	}
 
 	const definition = effectsRegistry.get(node.params.effectType);
+	const localTime = Math.max(0, time - node.params.timeOffset);
+	const resolvedParams = resolveEffectParamsAtTime({
+		effectId: node.params.effectId,
+		params: node.params.effectParams,
+		animations: node.params.animations,
+		localTime,
+	});
 	const passes = resolveEffectPasses({
 		definition,
-		effectParams: node.params.effectParams,
+		effectParams: resolvedParams,
 		width: context.renderer.width,
 		height: context.renderer.height,
 	});

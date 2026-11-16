@@ -1,12 +1,23 @@
 "use client";
 
 import { useState } from "react";
-import type { ParamValues } from "@/params";
+import type { ParamDefinition, ParamValues } from "@/params";
 import type { Effect } from "@/effects/types";
-import type { EffectElement, VisualElement } from "@/timeline";
+import type { EffectElement, TimelineElement, VisualElement } from "@/timeline";
 import { effectsRegistry } from "@/effects";
 import { useEditor } from "@/editor/use-editor";
 import { useElementPreview } from "@/timeline/hooks/use-element-preview";
+import { useElementPlayhead } from "@/components/editor/panels/properties/hooks/use-element-playhead";
+import {
+	useKeyframedParamProperty,
+	type KeyframedParamPropertyResult,
+} from "@/components/editor/panels/properties/hooks/use-keyframed-param-property";
+import {
+	buildEffectParamPath,
+	resolveEffectParamsAtTime,
+} from "@/animation/effect-param-channel";
+import type { ElementAnimations } from "@/animation/types";
+import type { MediaTime } from "@/wasm";
 import {
 	Section,
 	SectionContent,
@@ -34,10 +45,15 @@ export function StandaloneEffectTab({
 	element: EffectElement;
 	trackId: string;
 }) {
-	const { renderElement, previewUpdates, commit } = useElementPreview({
+	const { renderElement } = useElementPreview({
 		trackId,
 		elementId: element.id,
 		fallback: element,
+	});
+	const liveElement = renderElement as EffectElement;
+	const { localTime, isPlayheadWithinElementRange } = useElementPlayhead({
+		startTime: element.startTime,
+		duration: element.duration,
 	});
 
 	const effect: Effect = {
@@ -46,12 +62,12 @@ export function StandaloneEffectTab({
 		params: element.params,
 		enabled: true,
 	};
-
-	const previewParam = (key: string) => (value: number | string | boolean) => {
-		previewUpdates({
-			params: { ...(renderElement as EffectElement).params, [key]: value },
-		});
-	};
+	const resolvedParams = resolveEffectParamsAtTime({
+		effectId: element.id,
+		params: liveElement.params,
+		animations: liveElement.animations,
+		localTime,
+	});
 
 	return (
 		<div className="flex flex-col h-full">
@@ -60,9 +76,15 @@ export function StandaloneEffectTab({
 			</div>
 			<EffectSection
 				effect={effect}
-				renderParams={(renderElement as EffectElement).params}
-				previewParam={previewParam}
-				onCommit={commit}
+				trackId={trackId}
+				elementId={element.id}
+				animations={liveElement.animations}
+				localTime={localTime}
+				isPlayheadWithinElementRange={isPlayheadWithinElementRange}
+				renderParams={resolvedParams}
+				buildBaseUpdates={({ value, paramKey }) => ({
+					params: { ...liveElement.params, [paramKey]: value },
+				})}
 			/>
 		</div>
 	);
@@ -78,36 +100,41 @@ export function ClipEffectsTab({
 	const [dragIndex, setDragIndex] = useState<number | null>(null);
 	const [dropIndex, setDropIndex] = useState<number | null>(null);
 	const editor = useEditor();
-	const { renderElement, previewUpdates, commit } = useElementPreview({
+	const { renderElement } = useElementPreview({
 		trackId,
 		elementId: element.id,
 		fallback: element,
+	});
+	const liveElement = renderElement as VisualElement;
+	const { localTime, isPlayheadWithinElementRange } = useElementPlayhead({
+		startTime: element.startTime,
+		duration: element.duration,
 	});
 
 	const effects: Effect[] = element.effects ?? [];
 
 	const getRenderParams = ({ effectId }: { effectId: string }): ParamValues => {
-		return (
-			(renderElement as VisualElement).effects?.find((ef) => ef.id === effectId)
-				?.params ??
+		const baseParams =
+			liveElement.effects?.find((ef) => ef.id === effectId)?.params ??
 			effects.find((ef) => ef.id === effectId)?.params ??
-			{}
-		);
+			{};
+		return resolveEffectParamsAtTime({
+			effectId,
+			params: baseParams,
+			animations: liveElement.animations,
+			localTime,
+		});
 	};
 
-	const buildPreviewParam =
+	const buildClipBaseUpdates =
 		(effectId: string) =>
-		(key: string) =>
-		(value: number | string | boolean) => {
-			const updatedEffects = (
-				(renderElement as VisualElement).effects ?? []
-			).map((existing) =>
+		({ value, paramKey }: { value: number | string | boolean; paramKey: string }) => ({
+			effects: (liveElement.effects ?? []).map((existing) =>
 				existing.id !== effectId
 					? existing
-					: { ...existing, params: { ...existing.params, [key]: value } },
-			);
-			previewUpdates({ effects: updatedEffects });
-		};
+					: { ...existing, params: { ...existing.params, [paramKey]: value } },
+			),
+		});
 
 	const handleDragStart = ({ index }: { index: number }) => setDragIndex(index);
 
@@ -187,9 +214,13 @@ export function ClipEffectsTab({
 							>
 								<EffectSection
 									effect={effect}
+									trackId={trackId}
+									elementId={element.id}
+									animations={liveElement.animations}
+									localTime={localTime}
+									isPlayheadWithinElementRange={isPlayheadWithinElementRange}
 									renderParams={getRenderParams({ effectId: effect.id })}
-									previewParam={buildPreviewParam(effect.id)}
-									onCommit={commit}
+									buildBaseUpdates={buildClipBaseUpdates(effect.id)}
 									onToggle={() =>
 										editor.timeline.toggleClipEffect({
 											trackId,
@@ -248,16 +279,27 @@ function EmptyView({ onAddBlur }: { onAddBlur: () => void }) {
 
 function EffectSection({
 	effect,
+	trackId,
+	elementId,
+	animations,
+	localTime,
+	isPlayheadWithinElementRange,
 	renderParams,
-	previewParam,
-	onCommit,
+	buildBaseUpdates,
 	onToggle,
 	onRemove,
 }: {
 	effect: Effect;
+	trackId: string;
+	elementId: string;
+	animations: ElementAnimations | undefined;
+	localTime: MediaTime;
+	isPlayheadWithinElementRange: boolean;
 	renderParams: ParamValues;
-	previewParam: (key: string) => (value: number | string | boolean) => void;
-	onCommit: () => void;
+	buildBaseUpdates: (args: {
+		value: number | string | boolean;
+		paramKey: string;
+	}) => Partial<TimelineElement>;
 	onToggle?: () => void;
 	onRemove?: () => void;
 }) {
@@ -308,11 +350,18 @@ function EffectSection({
 					{definition.params.map((param) => (
 						<div key={param.key} className="flex flex-col gap-3.5">
 							<div className="px-4">
-								<PropertyParamField
+								<KeyframedEffectParamField
 									param={param}
-									value={renderParams[param.key] ?? param.default}
-									onPreview={previewParam(param.key)}
-									onCommit={onCommit}
+									effectId={effect.id}
+									trackId={trackId}
+									elementId={elementId}
+									animations={animations}
+									localTime={localTime}
+									isPlayheadWithinElementRange={isPlayheadWithinElementRange}
+									resolvedValue={renderParams[param.key] ?? param.default}
+									buildBaseUpdates={({ value }) =>
+										buildBaseUpdates({ value, paramKey: param.key })
+									}
 								/>
 							</div>
 							<Separator />
@@ -321,5 +370,55 @@ function EffectSection({
 				</SectionFields>
 			</SectionContent>
 		</Section>
+	);
+}
+
+function KeyframedEffectParamField({
+	param,
+	effectId,
+	trackId,
+	elementId,
+	animations,
+	localTime,
+	isPlayheadWithinElementRange,
+	resolvedValue,
+	buildBaseUpdates,
+}: {
+	param: ParamDefinition;
+	effectId: string;
+	trackId: string;
+	elementId: string;
+	animations: ElementAnimations | undefined;
+	localTime: MediaTime;
+	isPlayheadWithinElementRange: boolean;
+	resolvedValue: number | string | boolean;
+	buildBaseUpdates: (args: {
+		value: number | string | boolean;
+	}) => Partial<TimelineElement>;
+}) {
+	const animatedParam: KeyframedParamPropertyResult = useKeyframedParamProperty({
+		param,
+		trackId,
+		elementId,
+		animations,
+		propertyPath: buildEffectParamPath({ effectId, paramKey: param.key }),
+		localTime,
+		isPlayheadWithinElementRange,
+		resolvedValue,
+		buildBaseUpdates,
+	});
+
+	return (
+		<PropertyParamField
+			param={param}
+			value={resolvedValue}
+			onPreview={animatedParam.onPreview}
+			onCommit={animatedParam.onCommit}
+			keyframe={{
+				isActive: animatedParam.isKeyframedAtTime,
+				isDisabled: !isPlayheadWithinElementRange,
+				onToggle: animatedParam.toggleKeyframe,
+			}}
+		/>
 	);
 }

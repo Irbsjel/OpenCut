@@ -71,8 +71,10 @@ function buildTrackNodes({
 			if (element.type === "effect") {
 				nodes.push(
 					new EffectLayerNode({
+						effectId: element.id,
 						effectType: element.effectType,
 						effectParams: element.params,
+						animations: element.animations,
 						timeOffset: element.startTime,
 						duration: element.duration,
 					}),
