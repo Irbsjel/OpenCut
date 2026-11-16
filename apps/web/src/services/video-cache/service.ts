@@ -99,6 +99,7 @@ interface VideoSinkData {
 	exportVideo: HTMLVideoElement | null;
 	exportDecoderState: ExportDecoderState | null;
 	exportSinkFailed: boolean;
+	exportQueue: Promise<void>;
 	exportCanvases: HTMLCanvasElement[];
 	exportCtxs: Array<CanvasRenderingContext2D | null>;
 	exportRingCursor: number;
@@ -150,7 +151,7 @@ function getHiddenVideoContainer(): HTMLDivElement | null {
 	const div = document.createElement("div");
 	div.setAttribute("data-opencut-video-pool", "true");
 	div.style.cssText =
-		"position:fixed;left:-9999px;top:-9999px;width:8px;height:8px;opacity:0.01;pointer-events:none;overflow:hidden;z-index:-1;";
+		"position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;overflow:hidden;z-index:-1;";
 	document.body?.appendChild(div);
 	hiddenVideoContainer = div;
 	return div;
@@ -502,15 +503,26 @@ export class VideoCache {
 			const attempt = new AbortController();
 			this.exportWaiters.add(attempt);
 			this.exportingMedia.add(mediaId);
+			const runSerialized = <T>(fn: () => Promise<T>): Promise<T> => {
+				const base = sinkData.exportQueue ?? Promise.resolve();
+				const next = base.then(fn, fn);
+				sinkData.exportQueue = next.then(
+					() => undefined,
+					() => undefined,
+				);
+				return next;
+			};
 			try {
 				let exportFrame: WrappedCanvas | null;
 				try {
 					exportFrame = await waitForExportStep(
 						() =>
-							this.obtainExactExportFrame(
-								sinkData,
-								clampedTime,
-								attempt.signal,
+							runSerialized(() =>
+								this.obtainExactExportFrame(
+									sinkData,
+									clampedTime,
+									attempt.signal,
+								),
 							),
 						{
 							label: `Decodificar ${file.name} en ${clampedTime.toFixed(3)} s`,
@@ -522,6 +534,7 @@ export class VideoCache {
 					if (!(error instanceof ExportStepTimeout)) throw error;
 					// Retire the stuck decoder before trying an isolated native seek.
 					attempt.abort();
+					sinkData.exportQueue = Promise.resolve();
 					this.disposeExportDecoderState(sinkData);
 					sinkData.exportSinkFailed = true;
 					if (!this.exportMode || sinkData.disposed) throw error;
@@ -1421,10 +1434,21 @@ export class VideoCache {
 					const chosenFrame =
 						state.decodedFrames[0] ?? state.preRollFrame ?? null;
 					if (chosenFrame) {
+						const nextDecoded =
+							state.decodedFrames[0] === chosenFrame
+								? state.decodedFrames[1]
+								: state.decodedFrames[0];
+						const effectiveEnd = nextDecoded
+							? nextDecoded.timestamp
+							: state.packetsEnded
+								? chosenFrame.timestamp + Math.max(chosenFrame.duration, 0.5)
+								: chosenFrame.timestamp +
+									Math.max(chosenFrame.duration, sinkData.frameStep);
+						const startTolerance =
+							safeTarget <= 0.15 || needsSeek ? 0.15 : 0.005;
 						if (
-							chosenFrame.timestamp > safeTarget + 0.000001 ||
-							chosenFrame.timestamp + chosenFrame.duration <
-								safeTarget - 0.000001
+							chosenFrame.timestamp > safeTarget + startTolerance ||
+							effectiveEnd < safeTarget - 0.005
 						) {
 							throw new Error(
 								"Decoded frame does not cover requested source time",
@@ -1437,8 +1461,11 @@ export class VideoCache {
 						return chosenFrame;
 					}
 				} catch {
+					const hadCodecError = state.decoderError !== null;
 					this.disposeExportDecoderState(sinkData);
-					sinkData.exportSinkFailed = true;
+					if (hadCodecError) {
+						sinkData.exportSinkFailed = true;
+					}
 				}
 			}
 		}
@@ -1813,6 +1840,7 @@ export class VideoCache {
 				exportVideo: null,
 				exportDecoderState: null,
 				exportSinkFailed: false,
+				exportQueue: Promise.resolve(),
 				exportCanvases: [],
 				exportCtxs: [],
 				exportRingCursor: 0,

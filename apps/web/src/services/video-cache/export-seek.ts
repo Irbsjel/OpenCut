@@ -12,11 +12,13 @@ export async function seekExportVideo({
 }): Promise<void> {
 	await new Promise<void>((resolve, reject) => {
 		let requested = false;
+		let waitingForSeeked = false;
 		const cleanup = () => {
 			signal?.removeEventListener("abort", abort);
 			clearTimeout(timer);
-			for (const event of ["loadedmetadata", "loadeddata", "canplay", "seeked"])
+			for (const event of ["loadedmetadata", "loadeddata", "canplay"])
 				video.removeEventListener(event, check);
+			video.removeEventListener("seeked", onSeeked);
 			video.removeEventListener("error", fail);
 		};
 		const abort = () => {
@@ -35,6 +37,10 @@ export async function seekExportVideo({
 				),
 			);
 		};
+		const onSeeked = () => {
+			waitingForSeeked = false;
+			check();
+		};
 		const check = () => {
 			if (video.error) {
 				fail();
@@ -44,6 +50,7 @@ export async function seekExportVideo({
 			if (!requested) {
 				requested = true;
 				if (Math.abs(video.currentTime - time) > 0.0005) {
+					waitingForSeeked = true;
 					try {
 						video.currentTime = time;
 					} catch (e) {
@@ -54,6 +61,7 @@ export async function seekExportVideo({
 				}
 			}
 			if (
+				!waitingForSeeked &&
 				!video.seeking &&
 				video.readyState >= 2 &&
 				Math.abs(video.currentTime - time) <= 0.005
@@ -75,8 +83,9 @@ export async function seekExportVideo({
 			return;
 		}
 		signal?.addEventListener("abort", abort, { once: true });
-		for (const event of ["loadedmetadata", "loadeddata", "canplay", "seeked"])
+		for (const event of ["loadedmetadata", "loadeddata", "canplay"])
 			video.addEventListener(event, check);
+		video.addEventListener("seeked", onSeeked);
 		video.addEventListener("error", fail);
 		check();
 	});
