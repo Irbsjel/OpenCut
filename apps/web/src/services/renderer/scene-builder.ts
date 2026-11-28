@@ -44,6 +44,8 @@ function buildTrackNodes({
 	isPreview?: boolean;
 }): AnyBaseNode[] {
 	const nodes: AnyBaseNode[] = [];
+	const videoLanes = new Map<string, Array<Array<{ start: number; end: number }>>>();
+
 
 	for (const track of tracks) {
 		const elements = getVisibleSortedElements({ track });
@@ -93,9 +95,20 @@ function buildTrackNodes({
 					canvasFitMode;
 
 				if (element.type === "video" && mediaAsset.type === "video") {
+					// Reuse a decoder across cuts, but keep simultaneous source clocks independent.
+					const lanes = videoLanes.get(mediaAsset.id) ?? [];
+					const start = element.startTime;
+					const end = start + effectiveDuration;
+					const available = lanes.findIndex((intervals) =>
+						intervals.every((interval) => end <= interval.start || start >= interval.end),
+					);
+					const decoderLane = available === -1 ? lanes.length : available;
+					(lanes[decoderLane] ??= []).push({ start, end });
+					videoLanes.set(mediaAsset.id, lanes);
 					nodes.push(
 						new VideoNode({
 							mediaId: mediaAsset.id,
+							decoderLane,
 							url: mediaAsset.url,
 							file: mediaAsset.file,
 							duration: effectiveDuration,

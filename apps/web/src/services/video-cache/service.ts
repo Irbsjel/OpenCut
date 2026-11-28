@@ -191,13 +191,17 @@ function createPlayerSlot(
 	};
 }
 
+function videoSinkKey(mediaId: string, decoderLane: number): string {
+	return decoderLane === 0 ? mediaId : `${mediaId}:${decoderLane}`;
+}
+
 export class VideoCache {
 	private sinks = new Map<string, VideoSinkData>();
 	private initPromises = new Map<string, Promise<void>>();
 	private dirtyAfterAsyncSeek = false;
 	private exportMode = false;
 	private exportWaiters = new Set<AbortController>();
-	private exportingMedia = new Set<string>();
+	private exportingSinks = new Set<VideoSinkData>();
 	private playbackActive = false;
 	private watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -299,17 +303,17 @@ export class VideoCache {
 	private evictIdleVideoSinks(): void {
 		if (this.sinks.size < MAX_RESIDENT_VIDEO_SINKS) return;
 		const now = performance.now();
-		const candidates = [...this.sinks.values()]
+		const candidates = [...this.sinks]
 			.filter(
-				(s) =>
+				([, s]) =>
 					now - s.lastUsedWallMs > 2500 &&
-					!this.exportingMedia.has(s.mediaId) &&
+					!this.exportingSinks.has(s) &&
 					s.slots.every((slot) => !slot.seekInFlight),
 			)
-			.sort((a, b) => a.lastUsedWallMs - b.lastUsedWallMs);
-		for (const sink of candidates) {
+			.sort(([, a], [, b]) => a.lastUsedWallMs - b.lastUsedWallMs);
+		for (const [key] of candidates) {
 			if (this.sinks.size < MAX_RESIDENT_VIDEO_SINKS) break;
-			this.clearVideoSink({ mediaId: sink.mediaId });
+			this.disposeSink(key);
 		}
 	}
 
@@ -337,19 +341,21 @@ export class VideoCache {
 
 	prerollAt({
 		mediaId,
+		decoderLane = 0,
 		file,
 		time,
 		leadTimeSec,
 	}: {
 		mediaId: string;
+		decoderLane?: number;
 		file: File;
 		time: number;
 		leadTimeSec?: number;
 	}): void {
 		if (this.exportMode) return;
-		const sinkData = this.sinks.get(mediaId);
+		const sinkData = this.sinks.get(videoSinkKey(mediaId, decoderLane));
 		if (!sinkData) {
-			void this.ensureSink({ mediaId, file });
+			void this.ensureSink({ mediaId, file, decoderLane });
 			return;
 		}
 		if (sinkData.disposed) return;
@@ -460,29 +466,33 @@ export class VideoCache {
 
 	getFrameAt(params: {
 		mediaId: string;
+		decoderLane?: number;
 		file: File;
 		time: number;
 	}): Promise<WrappedCanvas | null>;
 	getFrameAt(params: {
 		mediaId: string;
+		decoderLane?: number;
 		file: File;
 		time: number;
 		directPreview: boolean;
 	}): Promise<PreviewVideoFrame | null>;
 	async getFrameAt({
 		mediaId,
+		decoderLane = 0,
 		file,
 		time,
 		directPreview = false,
 	}: {
 		mediaId: string;
+		decoderLane?: number;
 		file: File;
 		time: number;
 		directPreview?: boolean;
 	}): Promise<PreviewVideoFrame | null> {
-		await this.ensureSink({ mediaId, file });
+		await this.ensureSink({ mediaId, file, decoderLane });
 
-		const sinkData = this.sinks.get(mediaId);
+		const sinkData = this.sinks.get(videoSinkKey(mediaId, decoderLane));
 		if (!sinkData || sinkData.disposed) return null;
 
 		sinkData.lastUsedWallMs = performance.now();
@@ -502,7 +512,7 @@ export class VideoCache {
 		if (this.exportMode) {
 			const attempt = new AbortController();
 			this.exportWaiters.add(attempt);
-			this.exportingMedia.add(mediaId);
+			this.exportingSinks.add(sinkData);
 			const runSerialized = <T>(fn: () => Promise<T>): Promise<T> => {
 				const base = sinkData.exportQueue ?? Promise.resolve();
 				const next = base.then(fn, fn);
@@ -560,7 +570,7 @@ export class VideoCache {
 				);
 			} finally {
 				this.exportWaiters.delete(attempt);
-				this.exportingMedia.delete(mediaId);
+				this.exportingSinks.delete(sinkData);
 			}
 		}
 
@@ -1012,10 +1022,10 @@ export class VideoCache {
 		}
 	}
 
-	private evictOldestExportDecoderIfNeeded(activeMediaId: string): void {
+	private evictOldestExportDecoderIfNeeded(activeSink: VideoSinkData): void {
 		const activeSinks: VideoSinkData[] = [];
 		for (const s of this.sinks.values()) {
-			if (s.exportDecoderState && s.mediaId !== activeMediaId) {
+			if (s.exportDecoderState && s !== activeSink && !this.exportingSinks.has(s)) {
 				activeSinks.push(s);
 			}
 		}
@@ -1228,7 +1238,7 @@ export class VideoCache {
 		if (!sinkData.exportSinkFailed && typeof VideoDecoder !== "undefined") {
 			if (!sinkData.exportDecoderState) {
 				try {
-					this.evictOldestExportDecoderIfNeeded(sinkData.mediaId);
+					this.evictOldestExportDecoderIfNeeded(sinkData);
 					const input = new Input({
 						source: new BlobSource(sinkData.rawBlob),
 						formats: ALL_FORMATS,
@@ -1554,6 +1564,7 @@ export class VideoCache {
 			videoNodes.map(async (vn) => {
 				await this.ensureSink({
 					mediaId: vn.params.mediaId,
+					decoderLane: vn.params.decoderLane,
 					file: vn.params.file,
 				});
 			}),
@@ -1664,28 +1675,31 @@ export class VideoCache {
 
 	private async ensureSink({
 		mediaId,
+		decoderLane = 0,
 		file,
 	}: {
 		mediaId: string;
+		decoderLane?: number;
 		file: File;
 	}): Promise<void> {
-		const existing = this.sinks.get(mediaId);
+		const key = videoSinkKey(mediaId, decoderLane);
+		const existing = this.sinks.get(key);
 		if (existing) {
 			existing.lastUsedWallMs = performance.now();
 			return;
 		}
 		this.evictIdleVideoSinks();
 
-		if (this.initPromises.has(mediaId)) {
-			await this.initPromises.get(mediaId);
+		if (this.initPromises.has(key)) {
+			await this.initPromises.get(key);
 			return;
 		}
 
-		const initPromise = this.initializeSink({ mediaId, file }).finally(() => {
-			this.initPromises.delete(mediaId);
+		const initPromise = this.initializeSink({ key, mediaId, file }).finally(() => {
+			this.initPromises.delete(key);
 		});
 
-		this.initPromises.set(mediaId, initPromise);
+		this.initPromises.set(key, initPromise);
 		await initPromise;
 	}
 
@@ -1733,9 +1747,11 @@ export class VideoCache {
 	}
 
 	private async initializeSink({
+		key,
 		mediaId,
 		file,
 	}: {
+		key: string;
 		mediaId: string;
 		file: File;
 	}): Promise<void> {
@@ -1892,7 +1908,7 @@ export class VideoCache {
 				this.emitIntrinsicMetadataIfNeeded(sinkData);
 			}
 
-			this.sinks.set(mediaId, sinkData);
+			this.sinks.set(key, sinkData);
 			this.dirtyAfterAsyncSeek = true;
 			if (typeof window !== "undefined") {
 				window.dispatchEvent(
@@ -1911,7 +1927,13 @@ export class VideoCache {
 	}
 
 	clearVideoSink({ mediaId }: { mediaId: string }): void {
-		const sinkData = this.sinks.get(mediaId);
+		for (const [key, sink] of this.sinks) {
+			if (sink.mediaId === mediaId) this.disposeSink(key);
+		}
+	}
+
+	private disposeSink(key: string): void {
+		const sinkData = this.sinks.get(key);
 		if (sinkData) {
 			sinkData.disposed = true;
 			this.disposeExportDecoderState(sinkData);
@@ -1936,15 +1958,15 @@ export class VideoCache {
 				// ignore
 			}
 			sinkData.scrubCache.clear();
-			this.sinks.delete(mediaId);
+			this.sinks.delete(key);
 		}
 
-		this.initPromises.delete(mediaId);
+		this.initPromises.delete(key);
 	}
 
 	clearAll(): void {
-		for (const [mediaId] of this.sinks) {
-			this.clearVideoSink({ mediaId });
+		for (const key of this.sinks.keys()) {
+			this.disposeSink(key);
 		}
 	}
 

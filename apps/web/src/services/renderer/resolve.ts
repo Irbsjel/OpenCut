@@ -266,6 +266,7 @@ async function resolveVideoNode({
 				});
 			videoCache.prerollAt({
 				mediaId: node.params.mediaId,
+				decoderLane: node.params.decoderLane,
 				file: node.params.file,
 				time: mediaTimeToSeconds({
 					time: roundMediaTime({ time: startSourceTicks }),
@@ -286,6 +287,7 @@ async function resolveVideoNode({
 		});
 	const frame = await videoCache.getFrameAt({
 		mediaId: node.params.mediaId,
+		decoderLane: node.params.decoderLane,
 		file: node.params.file,
 		directPreview: context.renderer.isPreview,
 		time: mediaTimeToSeconds({
