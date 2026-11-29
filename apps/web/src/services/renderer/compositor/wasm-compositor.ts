@@ -96,6 +96,7 @@ class WasmCompositor {
 	private wasmCanvas: HTMLCanvasElement | null = null;
 	private initializedSize: { width: number; height: number } | null = null;
 	private wasmInitializedSize: { width: number; height: number } | null = null;
+	private gpuFailure: { error: unknown } | null = null;
 	private cache = new Map<string, RenderedCacheEntry | ExternalCacheEntry>();
 	private pendingTextures: TextureUploadDescriptor[] = [];
 
@@ -162,6 +163,7 @@ class WasmCompositor {
 			if (!nextIds.has(previousId)) {
 				if (
 					this.wasmCanvas &&
+					!this.gpuFailure &&
 					((entry.kind === "rendered" && entry.uploadedToWasm) ||
 						(entry.kind === "external" && entry.uploadedSource !== null))
 				) {
@@ -227,9 +229,27 @@ class WasmCompositor {
 			return;
 		}
 
-		this.ensureWasmInitialized({ width: frame.width, height: frame.height });
-		this.uploadAllToWasm();
-		renderFrame(frame);
+		if (!this.gpuFailure) {
+			try {
+				this.ensureWasmInitialized({ width: frame.width, height: frame.height });
+				this.uploadAllToWasm();
+				renderFrame(frame);
+			} catch (error) {
+				this.gpuFailure = { error };
+			}
+		}
+		if (this.gpuFailure) {
+			// The 2D compositor can preserve Gaussian blur, but cannot apply GPU masks.
+			const canRender2D = frame.items.every((item) => {
+				if (item.type === "layer" && item.mask) return false;
+				return item.effectPassGroups.every((group) =>
+					group.every((pass) => pass.shader === GAUSSIAN_BLUR_SHADER),
+				);
+			});
+			if (!activeCtx || !canRender2D) throw this.gpuFailure.error;
+			this.renderDirect2D(frame, activeCtx);
+			return;
+		}
 		if (isRenderPerfEnabled()) {
 			recordWasmFrameProfile(
 				getLastFrameProfile() as Array<{ name: string; durationMs: number }>,
