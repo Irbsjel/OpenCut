@@ -258,7 +258,12 @@ export class RendererManager {
 			console.error("Export failed:", error);
 			return {
 				success: false,
-				error: error instanceof Error ? error.message : "Unknown export error",
+				error:
+					error instanceof Error
+						? error.message
+						: typeof error === "string"
+							? error
+							: "Unknown export error",
 			};
 		}
 	}
