@@ -8,3 +8,8 @@ docs/
 
 # moon runtime cache
 .moon/cache/
+
+# generado y datos locales
+apps/web/.content-collections/
+apps/web/.wrangler/
+cloud-storage/
